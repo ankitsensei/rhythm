@@ -1,433 +1,444 @@
-import { useState, useRef, useEffect } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import YouTube from "react-youtube";
-import demoThumbnail from "./assets/rhythm-thumbnail.png";
-import { IoSearch } from "react-icons/io5";
-import { FaPause } from "react-icons/fa6";
-import { FaPlay } from "react-icons/fa6";
-import { FaVolumeHigh } from "react-icons/fa6";
-import { FaVolumeLow } from "react-icons/fa6";
-import { FaVolumeOff } from "react-icons/fa6";
-import { TbRepeatOff } from "react-icons/tb";
-import { TbRepeatOnce } from "react-icons/tb";
-import { TbRepeat } from "react-icons/tb";
+import Brand from "./components/Brand";
+import Hero from "./components/Hero";
+import NowPlaying from "./components/NowPlaying";
+import PlayerBar from "./components/PlayerBar";
+import Results from "./components/Results";
+import SearchBar from "./components/SearchBar";
+import SiteFooter from "./components/SiteFooter";
+import type { RepeatMode } from "./lib/player";
+import type { Track } from "./lib/youtube";
+import { searchTracks } from "./lib/youtube";
 
-interface VideoItem {
-  id: {
-    videoId: string;
-  };
-  snippet: {
-    title: string;
-    thumbnails: {
-      high: {
-        url: string;
-      };
-    };
-  };
-}
+type SearchStatus = "idle" | "loading" | "ready" | "error";
 
-interface YouTubeResponse {
-  items: VideoItem[];
-}
+type PlayerApi = {
+  playVideo: () => unknown;
+  pauseVideo: () => unknown;
+  seekTo: (seconds: number, allowSeekAhead: boolean) => unknown;
+  getPlayerState: () => number;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  getVolume: () => number;
+  setVolume: (volume: number) => unknown;
+};
 
-type RepeatMode = "off" | "one" | "all";
-
-const API_KEY = import.meta.env.VITE_YOUTUBE_API_KEY;
+const PLAYER_OPTIONS = {
+  width: "0",
+  height: "0",
+  playerVars: {
+    autoplay: 1,
+    playsinline: 1,
+    controls: 0,
+    disablekb: 1,
+    rel: 0,
+  },
+};
 
 export default function App() {
   const [query, setQuery] = useState("");
-  const [ytData, setYtData] = useState<YouTubeResponse | null>(null);
-  const [selectedVideo, setSelectedVideo] = useState<VideoItem | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [lastQuery, setLastQuery] = useState("");
+  const [tracks, setTracks] = useState<Track[]>([]);
+  const [status, setStatus] = useState<SearchStatus>("idle");
+  const [error, setError] = useState<string | null>(null);
+  const [selectedTrack, setSelectedTrack] = useState<Track | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [duration, setDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [volume, setVolume] = useState(100);
-  const [previousVolume, setPreviousVolume] = useState(100);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>("off");
-  const [suggestions, setSuggestions] = useState<string[]>([]);
-  const [showSuggestions, setShowSuggestions] = useState(true);
 
-  const playerRef = useRef<any>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const playerRef = useRef<PlayerApi | null>(null);
+  const lastVolumeRef = useRef(100);
+  const searchIdRef = useRef(0);
+  const resultsRef = useRef<HTMLDivElement>(null);
 
-  const searchVideos = async (searchTerm = query) => {
-    if (!searchTerm.trim()) return;
+  const position = selectedTrack
+    ? tracks.findIndex((track) => track.id === selectedTrack.id)
+    : -1;
+  const currentPosition = position >= 0 ? position + 1 : null;
+  const canSkip = tracks.length > 1;
+
+  const runSearch = async (term: string) => {
+    const trimmed = term.trim();
+    if (!trimmed) return;
+
+    const searchId = ++searchIdRef.current;
+    setStatus("loading");
+    setError(null);
+    setLastQuery(trimmed);
 
     try {
-      setLoading(true);
+      const nextTracks = await searchTracks(trimmed);
+      if (searchId !== searchIdRef.current) return;
 
-      const response = await fetch(
-        `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&q=${encodeURIComponent(
-          searchTerm,
-        )}&maxResults=10&key=${API_KEY}`,
+      setTracks(nextTracks);
+      setStatus("ready");
+
+      if (nextTracks.length > 0) {
+        const firstTrack = nextTracks[0];
+
+        if (selectedTrack?.id !== firstTrack.id) {
+          setSelectedTrack(firstTrack);
+          setCurrentTime(0);
+          setDuration(0);
+          setIsPlaying(true);
+        }
+      }
+    } catch (caught) {
+      if (searchId !== searchIdRef.current) return;
+
+      setTracks([]);
+      setStatus("error");
+      setError(
+        caught instanceof Error
+          ? caught.message
+          : "Something went wrong while searching. Please try again.",
       );
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch videos");
-      }
-
-      const data: YouTubeResponse = await response.json();
-
-      setYtData(data);
-      setSuggestions([]);
-
-      if (data.items.length > 0) {
-        setSelectedVideo(data.items[0]);
-      }
-
-      inputRef.current?.blur();
-    } catch (error) {
-      console.error(error);
-    } finally {
-      setLoading(false);
     }
   };
 
-  const handlePlayerReady = (event: any) => {
-    playerRef.current = event.target;
+  const handleSearch = (term: string) => {
+    setQuery(term);
+    void runSearch(term);
+  };
 
-    setTimeout(() => {
-      setDuration(playerRef.current.getDuration());
+  const handleSelectTrack = (track: Track) => {
+    if (selectedTrack?.id === track.id) {
+      togglePlayPause();
+      return;
+    }
 
-      playerRef.current.setVolume(100);
-      setVolume(100);
+    setSelectedTrack(track);
+    setCurrentTime(0);
+    setDuration(0);
+    setIsPlaying(true);
+  };
 
-      playerRef.current.playVideo();
+  const playNext = (direction: 1 | -1) => {
+    if (!selectedTrack || tracks.length === 0) return;
+
+    const index = tracks.findIndex((track) => track.id === selectedTrack.id);
+    if (index === -1) return;
+
+    const nextTrack =
+      tracks[(index + direction + tracks.length) % tracks.length];
+
+    if (nextTrack.id === selectedTrack.id) {
+      playerRef.current?.seekTo(0, true);
+      playerRef.current?.playVideo();
+      setCurrentTime(0);
       setIsPlaying(true);
-    }, 500);
-  };
-
-  const handleVolumeChange = (value: number) => {
-    if (!playerRef.current) return;
-
-    playerRef.current.setVolume(value);
-    setVolume(value);
-  };
-
-  // Handle Volume Mute
-  const handleVolMute = () => {
-    if (!playerRef.current) return;
-
-    if (volume > 0) {
-      setPreviousVolume(volume);
-      playerRef.current.setVolume(0);
-      setVolume(0);
-    } else {
-      playerRef.current.setVolume(previousVolume);
-      setVolume(previousVolume);
+      return;
     }
+
+    setSelectedTrack(nextTrack);
+    setCurrentTime(0);
+    setDuration(0);
+    setIsPlaying(true);
   };
 
-  const togglePlayPause = () => {
-    if (!playerRef.current) return;
+  const togglePlayPause = useCallback(() => {
+    const player = playerRef.current;
+    if (!player) return;
 
-    const state = playerRef.current.getPlayerState();
-
-    if (state === 1) {
-      playerRef.current.pauseVideo();
+    if (player.getPlayerState() === 1) {
+      player.pauseVideo();
       setIsPlaying(false);
     } else {
-      playerRef.current.playVideo();
+      player.playVideo();
       setIsPlaying(true);
     }
-  };
+  }, []);
 
-  const seekVideo = (value: number) => {
-    if (!playerRef.current) return;
+  const seekTo = useCallback((value: number) => {
+    const player = playerRef.current;
+    if (!player) return;
 
-    playerRef.current.seekTo(value, true);
+    player.seekTo(value, true);
     setCurrentTime(value);
+  }, []);
+
+  const handleVolumeChange = useCallback((value: number) => {
+    const player = playerRef.current;
+    if (player) player.setVolume(value);
+
+    if (value > 0) lastVolumeRef.current = value;
+    setVolume(value);
+  }, []);
+
+  const toggleMute = useCallback(() => {
+    const player = playerRef.current;
+    if (!player) return;
+
+    const current = player.getVolume();
+
+    if (current > 0) {
+      lastVolumeRef.current = current;
+      player.setVolume(0);
+      setVolume(0);
+    } else {
+      const restored = lastVolumeRef.current > 0 ? lastVolumeRef.current : 80;
+      player.setVolume(restored);
+      setVolume(restored);
+    }
+  }, []);
+
+  const toggleRepeat = useCallback(() => {
+    setRepeatMode((current) =>
+      current === "off" ? "one" : current === "one" ? "all" : "off",
+    );
+  }, []);
+
+  const handlePlayerReady = (event: { target: PlayerApi }) => {
+    playerRef.current = event.target;
+    event.target.setVolume(volume);
+    event.target.playVideo();
+    setIsPlaying(true);
   };
 
-  const toggleRepeat = () => {
-    setRepeatMode((prev) => {
-      if (prev === "off") return "one";
-      if (prev === "one") return "all";
-      return "off";
-    });
-  };
-
-  const handleVideoEnd = () => {
-    if (!playerRef.current) return;
-
-    // Repeat current song
+  const handleEnded = () => {
     if (repeatMode === "one") {
-      playerRef.current.seekTo(0);
-      playerRef.current.playVideo();
+      playerRef.current?.seekTo(0, true);
+      playerRef.current?.playVideo();
+      setCurrentTime(0);
+      setIsPlaying(true);
       return;
     }
 
-    // Repeat playlist
-    if (repeatMode === "all" && ytData) {
-      const currentIndex = ytData.items.findIndex(
-        (video) => video.id.videoId === selectedVideo?.id.videoId,
-      );
-
-      const nextIndex =
-        currentIndex === ytData.items.length - 1 ? 0 : currentIndex + 1;
-
-      setSelectedVideo(ytData.items[nextIndex]);
+    if (repeatMode === "all") {
+      playNext(1);
       return;
     }
 
-    // repeatMode === "off"
     setIsPlaying(false);
   };
 
-  const fetchSuggestions = async (searchQuery: string) => {
-    if (searchQuery.trim().length < 3) {
-      setSuggestions([]);
-      return;
-    }
-
-    try {
-      const response = await fetch(
-        `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&q=${encodeURIComponent(
-          searchQuery,
-        )}&maxResults=5&key=${API_KEY}`,
-      );
-
-      const data: YouTubeResponse = await response.json();
-
-      const titles = [...new Set(data.items.map((item) => item.snippet.title))];
-
-      setSuggestions(titles);
-    } catch (error) {
-      console.error(error);
-      setSuggestions([]);
-    }
-  };
-
   useEffect(() => {
-    const interval = setInterval(() => {
-      if (playerRef.current) {
-        setCurrentTime(playerRef.current.getCurrentTime());
-        setDuration(playerRef.current.getDuration());
-      }
-    }, 1000);
+    const interval = window.setInterval(() => {
+      const player = playerRef.current;
+      if (!player) return;
 
-    return () => clearInterval(interval);
-  }, []);
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "/") {
-        e.preventDefault();
-        inputRef.current?.focus();
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, []);
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
-
+      const activeElement = document.activeElement;
       if (
-        target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.isContentEditable
+        activeElement instanceof HTMLInputElement &&
+        activeElement.type === "range"
       ) {
         return;
       }
 
-      if (e.code === "Space") {
-        e.preventDefault();
+      setCurrentTime(player.getCurrentTime());
+
+      const nextDuration = player.getDuration();
+      if (Number.isFinite(nextDuration) && nextDuration > 0) {
+        setDuration(nextDuration);
+      }
+    }, 500);
+
+    return () => window.clearInterval(interval);
+  }, []);
+
+  useEffect(() => {
+    document.title = selectedTrack
+      ? `${selectedTrack.title} · Rhythm`
+      : "Rhythm — a calm music player";
+  }, [selectedTrack]);
+
+  useEffect(() => {
+    const hasFeedback =
+      status === "error" || (status === "ready" && tracks.length === 0);
+
+    if (!hasFeedback) return;
+
+    resultsRef.current?.scrollIntoView({
+      behavior: "smooth",
+      block: "start",
+    });
+  }, [status, tracks.length]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (target?.closest("input, textarea, select, [contenteditable='true']")) {
+        return;
+      }
+
+      if (event.code === "Space") {
+        if (target?.closest("button, a")) return;
+        event.preventDefault();
         togglePlayPause();
+        return;
+      }
+
+      if (event.code === "ArrowRight" || event.code === "ArrowLeft") {
+        const player = playerRef.current;
+        if (!player) return;
+
+        event.preventDefault();
+        const total = player.getDuration();
+        const delta = event.code === "ArrowRight" ? 5 : -5;
+        const nextTime = player.getCurrentTime() + delta;
+        const clamped = Math.max(
+          0,
+          total > 0 ? Math.min(nextTime, total) : nextTime,
+        );
+
+        seekTo(clamped);
+        return;
+      }
+
+      if (event.key.toLowerCase() === "m") {
+        event.preventDefault();
+        toggleMute();
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [seekTo, toggleMute, togglePlayPause]);
 
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, []);
-
-  const selectSuggestion = (suggestion: string) => {
-    setShowSuggestions(false);
-    setQuery(suggestion);
-    setSuggestions([]);
-    searchVideos(suggestion);
-  };
-
-  useEffect(() => {
-    if (!showSuggestions) return;
-
-    const timer = setTimeout(() => {
-      fetchSuggestions(query);
-    }, 300);
-
-    return () => clearTimeout(timer);
-  }, [query, showSuggestions]);
-
-  const formatTime = (time: number) => {
-    const minutes = Math.floor(time / 60);
-    const seconds = Math.floor(time % 60);
-
-    return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+  const handleQuickSearch = (term: string) => {
+    setQuery(term);
+    void runSearch(term);
   };
 
   return (
-    <div className="min-h-screen w-full flex flex-col items-center gap-6 px-6 py-20">
-      <h1 className="text-3xl font-bold">Rhythm 🎵</h1>
-
-      {!selectedVideo ? (
-        <div className="flex flex-col items-start">
-          <img
-            src={demoThumbnail}
-            alt="Rhythm"
-            className="h-80 rounded-2xl object-cover"
-          />
-
-          <p className="mt-4">Search for a song to start listening.</p>
-        </div>
-      ) : (
-        <div className="flex flex-col items-center gap-4 w-full max-w-xl">
-          <img
-            src={selectedVideo.snippet.thumbnails.high.url}
-            alt={selectedVideo.snippet.title}
-            className="w-full h-80 object-cover rounded-2xl border border-zinc-700"
-          />
-
-          <h2 className="text-center">{selectedVideo.snippet.title}</h2>
-
-          <YouTube
-            videoId={selectedVideo.id.videoId}
-            onReady={handlePlayerReady}
-            onEnd={handleVideoEnd}
-            opts={{
-              width: "0",
-              height: "0",
-              playerVars: {
-                autoplay: 1,
-              },
-            }}
-          />
-
-          <div className="w-full flex gap-2 items-center">
-            <p>{formatTime(currentTime)}</p>
-            <input
-              type="range"
-              min={0}
-              max={duration}
-              value={currentTime}
-              onChange={(e) => seekVideo(Number(e.target.value))}
-              className="w-full"
-            />
-            <p>{formatTime(duration)}</p>
-          </div>
-
-          <div className="flex gap-4 text-sm w-full justify-between">
-            <button
-              onClick={togglePlayPause}
-              className="px-4 py-2 rounded-lg border"
-            >
-              {isPlaying ? <FaPause /> : <FaPlay />}
-            </button>
-            <button
-              onClick={toggleRepeat}
-              className="px-2 py text-2xl rounded-lg border"
-            >
-              {repeatMode === "off" && <TbRepeatOff />}
-              {repeatMode === "one" && <TbRepeatOnce />}
-              {repeatMode === "all" && <TbRepeat />}
-            </button>
-            <div className="flex items-center justify-between">
-              <div className="flex items-center justify-center gap-2">
-                <span onClick={handleVolMute} className="cursor-pointer">
-                  {volume === 0 && <FaVolumeOff />}
-                  {volume > 0 && volume <= 60 && <FaVolumeLow />}
-                  {volume > 60 && <FaVolumeHigh />}
-                </span>
-
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={volume}
-                  onChange={(e) => handleVolumeChange(Number(e.target.value))}
-                  className="w-40"
-                />
-                <span className="w-8">{volume}%</span>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          searchVideos();
-        }}
-        className="border border-zinc-600 px-3 py-2 rounded-lg flex items-center gap-2"
+    <div className="relative flex min-h-dvh flex-col overflow-x-clip">
+      <a
+        href="#main"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-full focus:bg-white focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-black"
       >
-        <div className="relative">
-          <input
-            type="text"
-            ref={inputRef}
-            placeholder="Press / to focus"
-            value={query}
-            onChange={(e) => {
-              setShowSuggestions(true);
-              setQuery(e.target.value);
-            }}
-            className="outline-none w-72"
+        Skip to content
+      </a>
+
+      <BackgroundDecor />
+
+      <header className="relative z-30">
+        <div className="mx-auto grid w-full max-w-6xl grid-cols-1 gap-4 px-4 py-5 sm:px-6 md:grid-cols-[auto_minmax(0,1fr)] md:items-center md:gap-8 md:py-6 lg:grid-cols-[1fr_minmax(0,34rem)_1fr] lg:px-8">
+          <Brand />
+
+          <div className="w-full md:max-w-xl md:justify-self-end lg:max-w-none">
+            <SearchBar
+              query={query}
+              onQueryChange={setQuery}
+              onSearch={handleSearch}
+              isLoading={status === "loading"}
+            />
+          </div>
+
+          <div className="hidden items-center justify-end gap-2 text-[11px] text-zinc-500 lg:flex">
+            <span>Press</span>
+            <kbd className="kbd">/</kbd>
+            <span>to search</span>
+          </div>
+        </div>
+      </header>
+
+      <main
+        id="main"
+        className={`relative z-10 mx-auto flex w-full max-w-6xl flex-1 flex-col gap-12 px-4 pt-2 sm:gap-16 sm:px-6 sm:pt-6 lg:px-8 ${
+          selectedTrack ? "pb-44 sm:pb-48" : "pb-12"
+        }`}
+      >
+        <p role="status" aria-live="polite" className="sr-only">
+          {status === "loading"
+            ? "Searching YouTube"
+            : status === "error"
+              ? "Search failed"
+              : status === "ready"
+                ? `${tracks.length} results`
+                : ""}
+        </p>
+
+        {selectedTrack ? (
+          <NowPlaying
+            key={selectedTrack.id}
+            track={selectedTrack}
+            position={currentPosition}
+            total={tracks.length}
+            isPlaying={isPlaying}
+            onTogglePlay={togglePlayPause}
           />
+        ) : (
+          <Hero onQuickSearch={handleQuickSearch} />
+        )}
 
-          {showSuggestions && suggestions.length > 0 && (
-            <div className="absolute top-full left-0 mt-2 w-full rounded-lg border border-zinc-600 bg-white dark:bg-zinc-900 shadow-lg z-50">
-              {suggestions.map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  onClick={() => selectSuggestion(item)}
-                  className="block w-full text-left px-3 py-2 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                >
-                  {item}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        {status !== "idle" && (
+          <div ref={resultsRef} className="scroll-mt-6">
+            <Results
+              key={lastQuery}
+              query={lastQuery}
+              tracks={tracks}
+              status={status}
+              error={error}
+              selectedId={selectedTrack?.id ?? null}
+              isPlaying={isPlaying}
+              onSelect={handleSelectTrack}
+              onSearch={handleQuickSearch}
+              onRetry={() => void runSearch(lastQuery)}
+            />
+          </div>
+        )}
 
-        <button type="submit">
-          <IoSearch />
-        </button>
-      </form>
+        <SiteFooter />
+      </main>
 
-      {loading && <p>Loading...</p>}
-
-      {ytData && ytData.items.length > 0 && (
-        <div className="w-full max-w-xl flex flex-col gap-2">
-          <h3 className="font-semibold">Search Results</h3>
-
-          {ytData.items.map((video) => (
-            <button
-              key={video.id.videoId}
-              onClick={() => setSelectedVideo(video)}
-              className="flex items-center gap-3 p-2 rounded-lg border border-zinc-700 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800"
-            >
-              <img
-                src={video.snippet.thumbnails.high.url}
-                alt={video.snippet.title}
-                className="w-20 rounded-lg"
-              />
-
-              <span className="text-zinc-400 hover:text-zinc-200">
-                {video.snippet.title}
-              </span>
-            </button>
-          ))}
-        </div>
+      {selectedTrack && (
+        <PlayerBar
+          track={selectedTrack}
+          isPlaying={isPlaying}
+          currentTime={currentTime}
+          duration={duration}
+          volume={volume}
+          repeatMode={repeatMode}
+          canSkip={canSkip}
+          onTogglePlay={togglePlayPause}
+          onPrevious={() => playNext(-1)}
+          onNext={() => playNext(1)}
+          onSeek={seekTo}
+          onVolumeChange={handleVolumeChange}
+          onToggleMute={toggleMute}
+          onToggleRepeat={toggleRepeat}
+        />
       )}
+
+      {selectedTrack && (
+        <YouTube
+          videoId={selectedTrack.id}
+          onReady={handlePlayerReady}
+          onPlay={() => setIsPlaying(true)}
+          onPause={() => setIsPlaying(false)}
+          onEnd={handleEnded}
+          opts={PLAYER_OPTIONS}
+          className="pointer-events-none fixed bottom-0 left-0 h-0 w-0 overflow-hidden opacity-0"
+        />
+      )}
+    </div>
+  );
+}
+
+function BackgroundDecor() {
+  return (
+    <div
+      aria-hidden="true"
+      className="pointer-events-none fixed inset-0 -z-10 overflow-hidden"
+    >
+      <div className="absolute inset-0 bg-[radial-gradient(ellipse_80%_50%_at_50%_-20%,rgba(139,92,246,0.18),transparent)]" />
+
+      <div
+        className="absolute inset-0 opacity-70 [mask-image:radial-gradient(ellipse_75%_60%_at_50%_20%,black,transparent_80%)]"
+        style={{
+          backgroundImage:
+            "radial-gradient(rgba(255,255,255,0.05) 1px, transparent 1px)",
+          backgroundSize: "26px 26px",
+        }}
+      />
+
+      <div className="absolute -bottom-48 -right-40 h-[30rem] w-[30rem] rounded-full bg-[radial-gradient(closest-side,rgba(139,92,246,0.1),transparent)]" />
     </div>
   );
 }
